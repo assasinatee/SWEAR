@@ -58,24 +58,27 @@ torchrun --nproc_per_node=8 rl/train_grpo.py configs/grpo_choice.yaml
 ## Evaluation (MMAU / MMAR)
 
 ```bash
-python eval/eval_mmau_unified.py \
-    --model $BASE_MODEL --ckpt $CKPT \
-    --parquet /path/to/MMAU/test_mini.parquet \
-    --out results/mmau.json
+python eval/eval_mmau_unified.py --model $BASE_MODEL --ckpt $CKPT --parquet /path/to/MMAU/test_mini.parquet --out results/mmau.json
+
+python eval/eval_mmar_unified.py --model $BASE_MODEL --ckpt $CKPT --meta /path/to/MMAR/MMAR-meta.json --audio-dir /path/to/MMAR/audio --out results/mmar.json
 ```
 
-Option accuracy with exact duplicate choices treated as equivalent.
+MMAU reports option accuracy (exact duplicate choices treated as equivalent)
+with strict accuracy alongside. MMAR reports option accuracy
+(resolved-reference option match, answer-letter cue, or official RESPONSE-block
+string-match).
 
-MMAR uses the same prompt and parsing; the headline metric is resolved-reference
-option accuracy, with the official string-match scores kept as diagnostics:
+### Difficulty buckets
 
-```bash
-python eval/eval_mmar_unified.py \
-    --model $BASE_MODEL --ckpt $CKPT \
-    --meta /path/to/MMAR/MMAR-meta.json \
-    --audio-dir /path/to/MMAR/audio \
-    --out results/mmar.json
-```
+`eval/difficulty/MMAU/buckets.jsonl` and `eval/difficulty/MMAR/buckets.jsonl`
+(1000 records each, one JSON object per item). Beyond the original benchmark
+fields (`question`, `answer`, `meta`), each record adds:
+
+- `scores`: `QQ`, `IS`, `RD`, `PQ`, `PC`
+- `D_P`, `D_C`, `D_R`, `difficulty`
+- `bucket`, `bucket_name` (`easy` / `medium` / `hard`)
+
+MMAU results join by `idx`; MMAR results join by `id`.
 
 ## License
 

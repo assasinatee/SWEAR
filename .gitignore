@@ -27,3 +27,7 @@ results/
 # local configs with real paths
 configs/*.local.yaml
 .env
+
+# small difficulty metadata files (must be tracked despite *.jsonl)
+!eval/difficulty/MMAU/buckets.jsonl
+!eval/difficulty/MMAR/buckets.jsonl

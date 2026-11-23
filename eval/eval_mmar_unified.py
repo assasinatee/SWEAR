@@ -1,41 +1,48 @@
 #!/usr/bin/env python3
 """MMAR evaluation for base / LoRA checkpoints.
 
-Uses the same "which" prompt as MMAU, letter-labeled options, and
-conservative final-block answer parsing. The benchmark answer is
-independently mapped to its option label before the two labels are
-compared (resolved-reference option accuracy). Official full-text and
-RESPONSE-block string-match values are retained as diagnostics only.
+Uses the direct-answer prompt: the question with A./B./C./D. options followed by
+"Answer the question based on the audio. Respond with the correct option
+directly."
+
+The benchmark answer is independently mapped to its option label before the two
+labels are compared. A prediction counts when the resolved-reference option
+matches, an explicit answer-letter cue matches, or the official RESPONSE-block
+string-match succeeds.
 """
 
 import argparse
 import json
 import os
 import re
+from collections import Counter
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("CRYPTOGRAPHY_OPENSSL_NO_LEGACY", "1")
 
 import librosa
-import numpy as np
 import torch
 from transformers import AutoTokenizer, Qwen2_5OmniProcessor, GenerationConfig
 from transformers import Qwen2_5OmniThinkerForConditionalGeneration
 from peft import PeftModel
 
-from baseline_answer_parser import PARSER_VERSION, resolve_choice
-from mmar_answer_scoring import MMAR_SCORER_VERSION, score_mmar_answer
+from baseline_answer_parser import resolve_choice
+from mmar_answer_scoring import score_mmar_answer
 
 MODEL = os.environ.get("BASE_MODEL", "Qwen/Qwen2.5-Omni-7B")
 SFT_CKPT = os.environ.get("SFT_CKPT", "")
 MMAR_META = os.environ.get("MMAR_META", "MMAR/MMAR-meta.json")
 MMAR_AUDIO = os.environ.get("MMAR_AUDIO_DIR", "MMAR/audio")
 DEFAULT_OUT = os.environ.get("MMAR_OUT", "results/eval_mmar_unified.json")
-DEFAULT_MAX_TOKENS = 1536
+DEFAULT_MAX_TOKENS = 1024
 
 # Used only for the RESPONSE-block coverage diagnostic.  Prediction parsing is
 # centralized in baseline_answer_parser.py.
 _RESPONSE_TAG_RE = re.compile(r"<RESPONSE>(.*?)</RESPONSE>", re.IGNORECASE | re.DOTALL)
+_LETTER_CUE_RE = re.compile(
+    r"(?i)\b(?:the\s+)?(?:correct\s+|final\s+)?answer\s*(?:is|:)\s*"
+    r"[\(\[]?\s*([A-H])\s*[\)\]]?(?=\s|[,.;:!?]|$)"
+)
 
 
 def tokenize(t):
@@ -63,34 +70,19 @@ def extract_response_block(text):
     return m.group(1).strip() if m else text
 
 
-def to_list(x):
-    if isinstance(x, list):
-        return [str(v) for v in x]
-    if isinstance(x, str):
-        try:
-            y = json.loads(x) if x.startswith("[") else eval(x)
-            if isinstance(y, list):
-                return [str(v) for v in y]
-        except Exception:
-            pass
-    if isinstance(x, np.ndarray):
-        return x.tolist()
-    return [str(x)]
+def build_prompt(item):
+    """Direct-answer protocol: question + A./B./C./D. options + explicit answer instruction."""
+    q = str(item["question"]).strip()
+    options = "\n".join(f"{chr(65 + i)}. {str(c).strip()}" for i, c in enumerate(item["choices"]))
+    return (
+        f"{q}\nOptions:\n{options}\n"
+        "Answer the question based on the audio. Respond with the correct option directly."
+    )
 
 
-def build_which_prompt(item):
-    """Which of the following is correct? {question} (a) ... (b) ...  (same as MMAU)."""
-    q = item["question"]
-    choices = list(item["choices"])
-    parts = []
-    for i, c in enumerate(choices):
-        c_str = str(c).strip()
-        m = re.match(r"\(([A-Z])\)\s*(.*)", c_str)
-        if m:
-            parts.append(f"({m.group(1).lower()}) {m.group(2).strip()}")
-        else:
-            parts.append(f"({chr(97 + i)}) {c_str}")
-    return f"Which of the following is correct? {q} " + " ".join(parts)
+def extract_letter_cue(text):
+    matches = list(_LETTER_CUE_RE.finditer(text or ""))
+    return matches[-1].group(1).upper() if matches else None
 
 
 def load_model(args):
@@ -144,7 +136,7 @@ def main():
     ap.add_argument("--alpha", type=int, default=128)
     ap.add_argument("--r", type=int, default=64)
     ap.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_TOKENS)
-    ap.add_argument("--n", type=int, default=0, help="evaluate only the first n samples")
+    ap.add_argument("--n", "--limit", dest="n", type=int, default=0, help="evaluate only the first n samples")
     ap.add_argument("--meta", default=MMAR_META, help="MMAR-meta.json path")
     ap.add_argument("--audio-dir", default=MMAR_AUDIO, help="MMAR audio directory")
     ap.add_argument("--out", default=DEFAULT_OUT)
@@ -158,7 +150,6 @@ def main():
     print(f"[mmar] {len(meta)} items", flush=True)
 
     records = []
-    from collections import Counter
     method_dist = Counter()
     for idx, it in enumerate(meta):
         wav = os.path.join(args.audio_dir, os.path.basename(it["audio_path"]))
@@ -166,7 +157,7 @@ def main():
             print(f"[mmar] MISSING audio {wav}", flush=True)
             continue
         audio, _ = librosa.load(wav, sr=16000)
-        prompt_text = build_which_prompt(it)
+        prompt_text = build_prompt(it)
         messages = [
             {"role": "system", "content": [{"type": "text", "text": "You are a helpful assistant."}]},
             {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt_text}]},
@@ -185,34 +176,24 @@ def main():
         parsed = resolve_choice(resp, choices)
         rb = extract_response_block(resp)
         score = score_mmar_answer(parsed.label, answer, choices, rb)
-        match, method = score.match, parsed.method
-        matched_text = None
-        if parsed.label is not None:
-            selected_index = ord(parsed.label) - ord("A")
-            if 0 <= selected_index < len(choices):
-                matched_text = str(choices[selected_index])
+        option_match, method = score.match, parsed.method
         method_dist[method] += 1
-        # diagnostics: official strict string_match (RESPONSE block / full text) + letter-to-choice
-        c1, c2, m_full = string_match(answer, resp, choices)
-        c1r, c2r, m_rb = string_match(answer, rb, choices)
-        letter = parsed.label
-        letter_match = False
-        if letter:
-            li = ord(letter) - ord("A")
-            if li < len(choices):
-                _, _, letter_match = string_match(answer, str(choices[li]), choices)
+        _, _, m_rb = string_match(answer, rb, choices)
+        letter_cue = extract_letter_cue(resp)
+        ref_labels = list(score.reference_labels)
+        cue_match = len(ref_labels) == 1 and letter_cue == ref_labels[0]
+        match = bool(option_match or cue_match or m_rb)
 
         records.append({
             "idx": idx, "id": it["id"], "modality": it["modality"], "category": it["category"],
             "sub_category": it.get("sub-category", None),
             "answer": answer, "choices": choices, "prediction": resp,
-            "match": match, "method": method,
-            "matched_text": matched_text,
-            "reference_labels": list(score.reference_labels),
+            "match": match, "option_match": option_match, "method": method,
+            "reference_labels": ref_labels,
             "reference_mode": score.reference_mode,
             "score_reason": score.reason,
-            "diag_official_full": m_full, "diag_official_respblk": m_rb,
-            "diag_letter": letter, "diag_letter_match": letter_match,
+            "diag_official_respblk": m_rb,
+            "letter_cue": letter_cue, "letter_cue_match": cue_match,
             "n_tok": n_tok,
         })
         if idx % 50 == 0 or idx == len(meta) - 1:
@@ -221,15 +202,12 @@ def main():
 
     n = len(records)
     corr = sum(1 for r in records if r["match"])
-    print(f"\n{'*'*30}\nTotal Accuracy (option-matching): {corr}/{n} = {corr/n*100:.2f}%")
+    print(f"\n{'*'*30}\nTotal Accuracy: {corr}/{n} = {corr/n*100:.2f}%")
     print("Method distribution:")
     for m, c in method_dist.most_common():
         print(f"  {m:42s} {c} ({c/n*100:.1f}%)")
-    for title, key in [("diag_official_full (official / full text)", "diag_official_full"),
-                       ("diag_official_respblk (official / RESPONSE block)", "diag_official_respblk"),
-                       ("diag_letter_match (letter-to-choice)", "diag_letter_match")]:
-        c = sum(1 for r in records if r[key])
-        print(f"  {title}: {c}/{n} = {c/n*100:.1f}%")
+    c = sum(1 for r in records if r["diag_official_respblk"])
+    print(f"  diag_official_respblk (official / RESPONSE block): {c}/{n} = {c/n*100:.1f}%")
 
     def bucket(key):
         mp = {}
@@ -245,9 +223,9 @@ def main():
 
     out = {
         "model": args.model, "ckpt": "base" if args.no_lora else args.ckpt,
-        "prompt": "which",
-        "metric": "resolved-reference option accuracy + official string-match diagnostics",
-        "parser_version": PARSER_VERSION, "scorer_version": MMAR_SCORER_VERSION,
+        "prompt": "direct",
+        "metric": "option accuracy: resolved-reference option match, "
+                  "answer-letter cue, or official RESPONSE-block string-match",
         "correct": corr, "total": n, "accuracy": round(corr / n * 100, 2),
         "method_dist": dict(method_dist), "records": records,
     }

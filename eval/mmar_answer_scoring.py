@@ -14,7 +14,6 @@ import unicodedata
 from typing import Sequence
 
 
-MMAR_SCORER_VERSION = "mmar-reference-option-v1"
 
 
 def normalize_text(value: str) -> str:

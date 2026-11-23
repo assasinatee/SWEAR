@@ -36,11 +36,6 @@ MMAU = os.environ.get("MMAU_PARQUET", "MMAU-test-mini/test_mini.parquet")
 DEFAULT_OUT = os.environ.get("MMAU_OUT", "results/eval_mmau_unified.json")
 DEFAULT_MAX_TOKENS = 1536
 
-# Used only for the RESPONSE-block coverage diagnostic.  Prediction parsing is
-# centralized in baseline_answer_parser.py.
-_RESPONSE_TAG_RE = re.compile(r"<RESPONSE>(.*?)</RESPONSE>", re.IGNORECASE | re.DOTALL)
-
-
 def resolve_pred(resp, choices):
     """Return the model's selected label and an auditable parse method."""
 
@@ -91,17 +86,6 @@ def build_which_prompt(question, choices):
         else:
             parts.append(f"({chr(97 + i)}) {c_str}")
     return f"Which of the following is correct? {question.strip()} " + " ".join(parts)
-
-
-def build_options_prompt(question, choices, suffix):
-    return f"Question: {question}\nOptions:\n" + "\n".join(choices) + "\n" + suffix
-
-
-PROMPTS = {
-    "which": build_which_prompt,
-    "direct": lambda q, cs: build_options_prompt(q, cs, "Please output the letter of the correct answer directly."),
-    "cot": lambda q, cs: build_options_prompt(q, cs, "Please analyze the audio and answer the question."),
-}
 
 
 def load_model(args):
@@ -155,10 +139,8 @@ def main():
                     help="manual merge scales LoRA by alpha/r (default 128/64=2.0)")
     ap.add_argument("--alpha", type=int, default=128)
     ap.add_argument("--r", type=int, default=64)
-    ap.add_argument("--prompt", choices=list(PROMPTS), default="which",
-                    help="which matches training (default); direct/cot are baselines")
     ap.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_TOKENS)
-    ap.add_argument("--n", type=int, default=0, help="evaluate only the first n samples")
+    ap.add_argument("--n", "--limit", dest="n", type=int, default=0, help="evaluate only the first n samples")
     ap.add_argument("--parquet", default=MMAU,
                      help="MMAU test_mini.parquet path")
     ap.add_argument("--out", default=DEFAULT_OUT)
@@ -168,7 +150,7 @@ def main():
     df = pd.read_parquet(args.parquet)
     if args.n:
         df = df.iloc[:args.n]
-    print(f"[mmau] {len(df)} items, prompt={args.prompt}", flush=True)
+    print(f"[mmau] {len(df)} items", flush=True)
 
     predictions, gts, methods, n_toks, truncated, responses = [], [], [], [], [], []
     matches, strict_matches, duplicate_matches = [], [], []
@@ -178,7 +160,7 @@ def main():
         audio, _ = librosa.load(io.BytesIO(row["context"]["bytes"]), sr=16000)
         question = str(row["instruction"])
         choices = to_list(row["choices"])
-        user_text = PROMPTS[args.prompt](question, choices)
+        user_text = build_which_prompt(question, choices)
         messages = [
             {"role": "system", "content": [{"type": "text",
                                             "text": "You are a helpful assistant."}]},
@@ -213,7 +195,6 @@ def main():
     duplicate_corrected = sum(duplicate_matches)
     acc = correct / len(df) * 100
     strict_acc = strict_correct / len(df) * 100
-    resp_hit = sum(1 for r in responses if _RESPONSE_TAG_RE.search(r))
     trunc_rate = sum(truncated) / len(truncated) * 100
     method_dist = {}
     for m in methods:
@@ -223,7 +204,6 @@ def main():
           f"(strict={strict_correct}/{len(df)}={strict_acc:.2f}%, "
           f"duplicate_corrected=+{duplicate_corrected})")
     print(f"[mmau] method_dist={method_dist}")
-    print(f"[mmau] <RESPONSE> hit={resp_hit}/{len(df)} = {resp_hit/len(df)*100:.1f}%")
     print(f"[mmau] truncated={trunc_rate:.1f}%  avg_tok={statistics.mean(n_toks):.1f}")
 
     # category / difficulty / task breakdowns
@@ -247,15 +227,14 @@ def main():
             if t >= 10:
                 print(f"  {key:12s} {v:12s} {c:4d}/{t:<4d} = {c/t*100:5.1f}%")
 
-    mtag = "base" if args.no_lora else ("rl" + (args.ckpt.split("step_")[1] if "step_" in args.ckpt else "sft"))
     out = {
-        "model": MODEL, "ckpt": "base" if args.no_lora else args.ckpt, "prompt": args.prompt,
+        "model": args.model, "ckpt": "base" if args.no_lora else args.ckpt,
         "max_new_tokens": args.max_new_tokens, "merge": args.merge,
         "correct": correct, "total": len(df), "accuracy": round(acc, 2),
         "strict_correct": strict_correct, "strict_accuracy": round(strict_acc, 2),
         "duplicate_equivalent_corrected": duplicate_corrected,
         "metric": "option accuracy with exact duplicate choices treated as equivalent",
-        "method_dist": method_dist, "resp_block_hit": resp_hit,
+        "method_dist": method_dist,
         "truncated_rate": round(trunc_rate, 2), "avg_tokens": round(statistics.mean(n_toks), 1),
         "buckets": buckets,
         "records": [{"idx": i, "question": questions[i], "choices": all_choices[i],
